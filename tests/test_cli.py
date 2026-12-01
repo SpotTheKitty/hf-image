@@ -19,7 +19,8 @@ import json, os, sys
 args = sys.argv[1:]
 def record(**extra):
     with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
-        f.write(json.dumps({{"args": args, **extra}}) + "\\n")
+        platform = os.environ.get("DOCKER_DEFAULT_PLATFORM")
+        f.write(json.dumps({{"args": args, "default_platform": platform, **extra}}) + "\\n")
 if args[:1] == ["info"]:
     print(os.environ.get("FAKE_DOCKER_INFO") or {json.dumps(INFO)!r})
 elif args[:2] == ["buildx", "inspect"]:
@@ -58,7 +59,7 @@ def hfi(tmp_path: Path):
     (bin_dir / "docker").write_text(FAKE_DOCKER)
     (bin_dir / "docker").chmod(0o755)
     log = tmp_path / "docker.log"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_IMAGE_", "HF_XET_", "BUILDX_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_IMAGE_", "HF_XET_", "BUILDX_", "DOCKER_"))}
     env |= {"PATH": f"{bin_dir}:{env['PATH']}", "FAKE_DOCKER_LOG": str(log), "HF_TOKEN": "hf_test"}
     env |= {"HF_IMAGE_HELPER_IMAGE": "helper:test", "DOCKER_CONFIG": str(tmp_path / "no-docker-config")}
 
@@ -85,6 +86,23 @@ def test_pull(hfi):
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/aarch64"]
     assert helper["token"] == "hf_test"
     assert not any("hf_test" in a for a in helper["args"])
+
+
+def test_pull_takes_the_default_platform_docker_takes(hfi):
+    _, (helper,) = hfi("pull", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64"]
+    _, (helper,) = hfi("pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x", DOCKER_DEFAULT_PLATFORM="linux/amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x"]
+
+
+def test_a_lone_default_architecture_is_linux(hfi):
+    _, (helper, _) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    _, (helper,) = hfi("pull", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="x86_64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/x86_64"]
+    for bad in ("linux", "linux/", "a/b/c/d"):
+        done, calls = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM=bad)
+        assert done.returncode == 1 and f"DOCKER_DEFAULT_PLATFORM={bad} is not" in done.stderr and not calls
 
 
 def test_pull_layout(hfi, tmp_path: Path):
@@ -133,12 +151,23 @@ def test_run(hfi):
     done, (helper, run) = hfi("run", *args)
     assert done.returncode == 0, done.stderr
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/aarch64", "--if-stale"]
+    assert not any("HF_IMAGE_PLATFORM_ASKED" in a for a in helper["args"])
     assert run["args"] == ["run", *args]
 
 
 def test_run_pulls_the_platform_it_runs(hfi):
+    # Asked for: the helper checks the local image has it. In its environment, which older helpers ignore.
+    asked = ["-e", "HF_IMAGE_PLATFORM_ASKED=1", "helper:test"]
     _, (helper, _) = hfi("run", "--platform=linux/amd64", "cr.hf.co/a/b:v1", "--platform", "x")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
+    _, (helper, run) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
+    # The helper itself runs on the daemon's platform; the user's container on the one asked for.
+    assert (helper["default_platform"], run["default_platform"]) == (None, "linux/amd64")
+    _, (helper, _) = hfi("run", "--platform", "linux/s390x", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x", "--if-stale"]
 
 
 def test_run_needs_an_image(hfi):

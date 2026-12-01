@@ -58,14 +58,22 @@ class Layout:
         return f"{os.getuid()}:{os.getgid()}"
 
 
+def native(env: dict[str, str]) -> dict[str, str]:
+    """`env` for the `docker` commands that pull and run the helper image: it runs on the daemon's own
+    platform, whatever DOCKER_DEFAULT_PLATFORM picks for the user's images."""
+    return {k: v for k, v in env.items() if k != "DOCKER_DEFAULT_PLATFORM"}
+
+
 class Helper:
     """Runs helper containers against one daemon's image store, or none (`copy`)."""
 
-    def __init__(self, daemon: Daemon | None, network: str = "host"):
+    def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
         self.image = os.environ.get("HF_IMAGE_HELPER_IMAGE") or HELPER_IMAGE
         self.daemon = daemon
         self.network = network
         """`docker run --network`: BuildKit's network, or the daemon's."""
+        self.env = env or {}
+        """Set in the helper's environment: options that a helper older than this CLI ignores."""
 
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
         volume = os.environ.get("HF_IMAGE_CACHE_VOLUME") or CACHE_VOLUME
@@ -83,6 +91,8 @@ class Helper:
         for name in sorted(os.environ):
             if name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE"):
                 cmd += ["-e", name]
+        for name, value in sorted(self.env.items()):
+            cmd += ["-e", f"{name}={value}"]
         cmd.append(self.image)
         if store:
             d = self.daemon
@@ -96,7 +106,7 @@ class Helper:
         click.echo(f"Pulling the helper image {self.image.split('@')[0]}", err=True)
         with anonymous() as env:
             # On failure, `docker run` pulls it with the user's credentials and reports why.
-            subprocess.run(["docker", "pull", "-q", self.image], env=env, capture_output=True)
+            subprocess.run(["docker", "pull", "-q", self.image], env=native(env), capture_output=True)
 
     def start(
         self, op: list[str], token: str | None, layout: Layout | None = None, progress: Progress | None = None
@@ -106,6 +116,7 @@ class Helper:
             self.fetch()
             proc = subprocess.Popen(
                 self.command(op, layout),
+                env=native(dict(os.environ)),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE if progress else None,

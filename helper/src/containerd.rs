@@ -18,7 +18,7 @@ use containerd_client::services::v1::snapshots::{
 };
 use containerd_client::services::v1::{
     ApplyRequest, CreateImageRequest, CreateRequest, DeleteRequest, GetImageRequest, Image, Info, InfoRequest,
-    PluginsRequest, ReadContentRequest, UpdateImageRequest, WriteAction, WriteContentRequest,
+    PluginsRequest, ReadContentRequest, UpdateImageRequest, UpdateRequest, WriteAction, WriteContentRequest,
 };
 use containerd_client::types::{Descriptor, Mount};
 use futures::{Stream, StreamExt};
@@ -118,6 +118,38 @@ impl Containerd {
         }
     }
 
+    /// Content small enough to hold in memory (a manifest, an index), or `None` when it is not there.
+    pub async fn get(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
+        let not_found = |s: &tonic::Status| s.code() == Code::NotFound;
+        let mut stream = match self.read(digest).await {
+            Ok(s) => s,
+            Err(e) if e.downcast_ref().is_some_and(not_found) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(c) => bytes.extend_from_slice(&c),
+                Err(e) if e.downcast_ref().is_some_and(not_found) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(bytes.into()))
+    }
+
+    /// Sets `labels` on content that exists; its other labels stay.
+    pub async fn label(&self, digest: &str, labels: HashMap<String, String>) -> anyhow::Result<()> {
+        // An empty mask would replace every label.
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let paths = labels.keys().map(|k| format!("labels.{k}")).collect();
+        let info = Info { digest: digest.into(), labels, ..Default::default() };
+        let update = UpdateRequest { info: Some(info), update_mask: Some(prost_types::FieldMask { paths }) };
+        ContentClient::new(self.channel.clone()).update(self.req(update)).await?;
+        Ok(())
+    }
+
     pub async fn read(&self, digest: &str) -> anyhow::Result<impl Stream<Item = anyhow::Result<Bytes>> + use<>> {
         let msg = ReadContentRequest { digest: digest.into(), offset: 0, size: 0 };
         let stream = ContentClient::new(self.channel.clone()).read(self.req(msg)).await?.into_inner();
@@ -125,14 +157,14 @@ impl Containerd {
     }
 
     /// Writes content from a stream; containerd verifies digest and size on commit. Content that
-    /// already exists is left as is.
+    /// already exists is left as is, labels included: returns whether it was written.
     pub async fn write(
         &self,
         digest: &str,
         size: u64,
         labels: HashMap<String, String>,
         data: impl Stream<Item = anyhow::Result<Bytes>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let reference = format!("hf-image-{}-{}", digest.trim_start_matches("sha256:"), uuid::Uuid::new_v4());
         let (tx, rx) = mpsc::channel::<WriteContentRequest>(4);
         let request = |action: WriteAction, offset: u64| WriteContentRequest {
@@ -175,14 +207,10 @@ impl Containerd {
         commit.labels = labels;
         let _ = tx.send(commit).await;
         drop(tx);
-        match acks.await? {
-            Ok(_) => Ok(()),
-            Err(s) if s.code() == Code::AlreadyExists => Ok(()),
-            Err(s) => bail!("containerd refused {digest}: {}", s.message()),
-        }
+        written(acks.await?.map(drop), digest)
     }
 
-    pub async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<()> {
+    pub async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<bool> {
         let size = bytes.len() as u64;
         self.write(digest, size, labels, futures::stream::iter([Ok(bytes)])).await
     }
@@ -313,6 +341,15 @@ impl From<&oci::Descriptor> for Descriptor {
     }
 }
 
+/// Whether a write's commit wrote: content already there is refused as `AlreadyExists`.
+fn written(commit: Result<(), tonic::Status>, digest: &str) -> anyhow::Result<bool> {
+    match commit {
+        Ok(()) => Ok(true),
+        Err(s) if s.code() == Code::AlreadyExists => Ok(false),
+        Err(s) => bail!("containerd refused {digest}: {}", s.message()),
+    }
+}
+
 /// RFC 3339 to the second, as `containerd.io/gc.expire` wants it.
 fn rfc3339(t: SystemTime) -> String {
     let mut ts = prost_types::Timestamp::from(t);
@@ -336,6 +373,14 @@ mod tests {
         assert_eq!(got, vec![mount("overlay", "overlay", &["rw", "upperdir=/s/1/fs"])]);
         let layered = vec![mount("overlay", "overlay", &["upperdir=/s/2/fs", "lowerdir=/s/1/fs"])];
         assert_eq!(Containerd::upper_only(layered.clone()), layered);
+    }
+
+    #[test]
+    fn a_write_of_content_already_there_writes_nothing() {
+        assert!(written(Ok(()), "d").unwrap());
+        assert!(!written(Err(tonic::Status::already_exists("exists")), "d").unwrap());
+        let err = written(Err(tonic::Status::failed_precondition("bad size")), "d").unwrap_err();
+        assert_eq!(err.to_string(), "containerd refused d: bad size");
     }
 
     #[test]
