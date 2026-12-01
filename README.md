@@ -4,8 +4,9 @@ Fast build, push, pull and run of container images on the Hugging Face registry 
 an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-extensions).
 
 ```console
-$ hf image build -t cr.hf.co/acme/app:v2 .       # your Dockerfile, your buildx
+$ hf image build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
 $ hf image push cr.hf.co/acme/app:v2              # an image already in your Docker store
+$ hf image copy busybox cr.hf.co/acme/busybox     # from any registry, without Docker's store
 $ hf image pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
 $ hf image run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
 $ hf image untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
@@ -40,11 +41,22 @@ Because layers are stored as tar, pushing an image with compressed layers gives 
 as `docker push`, so signatures and pins by digest keep working, but compressed layers don't
 deduplicate chunk by chunk.
 
+## Copy from another registry
+
+`hf image copy SOURCE IMAGE` brings an image from Docker Hub, ghcr.io, quay.io, nvcr.io or any other
+registry to cr.hf.co, every platform of it. The helper streams each layer from the source registry
+into Xet, not through Docker's image store, and converts layers to tar as `push` does
+(`--preserve-digests` keeps the source's digests). SOURCE is named as for `docker pull` (`busybox`,
+`vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's. The
+source must be public, or on cr.hf.co: private images on other registries are not supported, and
+`HF_IMAGE_TOKEN_REGISTRIES` is only for registries that authenticate with the Hugging Face token.
+`copy` doesn't use Docker's image store, so it works with the classic one too.
+
 ## How it runs
 
 `hf image` is a small Python CLI that drives `docker`. The work runs in a helper container next to
-the Docker daemon: [`hf-image-helper`](helper) (Rust), with containerd's socket and a named volume
-for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
+the Docker daemon: [`hf-image-helper`](helper) (Rust), with containerd's socket (except for `copy`)
+and a named volume for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
 Docker Desktop and Lima).
 
@@ -59,7 +71,7 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 
 - Docker with the [containerd image store](https://docs.docker.com/engine/storage/containerd/)
   (the default for new Docker 29 installs), rootful or rootless, on Linux or in a macOS VM. The
-  classic graphdriver store and Windows are not supported.
+  classic graphdriver store (except for `copy`) and Windows are not supported.
 - For `build`: the `docker` builder driver, or a `docker-container` builder.
 - A Hugging Face token with access to the image's repository: `hf auth login`, `HF_TOKEN`, or
   `--token`.
@@ -71,7 +83,7 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 
 | Variable | Default | |
 |---|---|---|
-| `HF_IMAGE_CONCURRENCY` | 6 | layers transferred at once |
+| `HF_IMAGE_CONCURRENCY` | 6 | blobs transferred at once, across an image's platforms; also manifests fetched and put at once |
 | `HF_IMAGE_CHUNK_CACHE_BYTES` | 0 (off) | Xet chunk cache for pulls, in bytes: re-pulls of rebuilt layers get cheaper, cold pulls slower |
 | `HF_IMAGE_CACHE_VOLUME` | `hf-image-cache` | named volume for the helper's Xet caches |
 | `HF_IMAGE_HELPER_IMAGE` | pinned for each version | the helper image |

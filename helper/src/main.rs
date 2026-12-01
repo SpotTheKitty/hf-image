@@ -11,7 +11,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(name = "hf-image-helper", version)]
 struct Cli {
-    /// containerd's socket, for ops on the daemon's image store (OCI layout ops run without it).
+    /// containerd's socket, for ops on the daemon's image store (OCI layout ops and `copy` run
+    /// without it).
     #[arg(long, requires_all = ["namespace", "snapshotter"])]
     containerd: Option<String>,
     #[arg(long, requires = "containerd")]
@@ -86,6 +87,10 @@ mod tests {
 
         let cli = parse(&["push", "cr.hf.co/a/b:v1", "--from", "oci:/layout", "--preserve-digests"]);
         assert!(matches!(cli.op, Op::Push { ref from, preserve_digests: true, .. } if from == "oci:/layout"));
+
+        let cli = parse(&["copy", "--preserve-digests", "--", "--busybox", "cr.hf.co/a/b"]);
+        assert!(cli.store().is_none());
+        assert!(matches!(cli.op, Op::Copy { ref source, preserve_digests: true, .. } if source == "--busybox"));
 
         let cli = parse(&[&store[..], &["serve", "cr.hf.co/a/b"]].concat());
         assert!(matches!(cli.op, Op::Serve { .. }));

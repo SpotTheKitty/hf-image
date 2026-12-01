@@ -42,6 +42,14 @@ pub enum Op {
         #[arg(long)]
         preserve_digests: bool,
     },
+    /// Copies an image from another registry (named as for `docker pull`) to `image`; prints the
+    /// digest. `image` without a tag takes the source's, `latest` when the source is by digest.
+    Copy {
+        source: String,
+        image: String,
+        #[arg(long)]
+        preserve_digests: bool,
+    },
     /// Serves the build endpoint on loopback; prints its `Endpoint`, then its `Summary` once stopped.
     Serve { image: String },
     /// Deletes an image by digest; the registry refuses while a tag or an index references it.
@@ -79,11 +87,16 @@ impl Op {
                     None => Origin::Store { store: Self::store(store)?, name: from },
                 };
                 let opts = PushOpts { image: ImageRef::parse(&image)?, token, from, preserve_digests };
-                let digest = tokio::select! {
-                    digest = push(&opts) => digest?,
-                    () = host.stopped() => bail!("stopped"),
-                };
-                Self::print_digest(&digest);
+                Self::push_until_stopped(opts, host).await?;
+            }
+            Op::Copy { source, image, preserve_digests } => {
+                let source = ImageRef::parse_source(&source)?;
+                let image = Self::copy_target(&source, &image)?;
+                Self::push_until_stopped(
+                    PushOpts { image, token, from: Origin::Registry(source), preserve_digests },
+                    host,
+                )
+                .await?;
             }
             Op::Serve { image } => {
                 let registry = Registry::new(&ImageRef::parse(&image)?, token, true)?;
@@ -113,6 +126,27 @@ impl Op {
                 Self::print_digest(&manifest.digest);
             }
         }
+        Ok(())
+    }
+
+    /// Where `copy` pushes: `image`, with the source's tag when it has none (`latest` when the
+    /// source is by digest), so copying `foo:v1` never overwrites `latest`.
+    fn copy_target(source: &ImageRef, image: &str) -> anyhow::Result<ImageRef> {
+        let mut image = ImageRef::parse(image)?;
+        if image.digest.is_some() {
+            bail!("{image}: copy pushes to a tag, not a digest");
+        }
+        image.tag = image.tag.or_else(|| source.tag.clone()).or_else(|| Some("latest".into()));
+        Ok(image)
+    }
+
+    /// Pushes until done, or until the host asks to stop; prints the digest.
+    async fn push_until_stopped(opts: PushOpts, host: HostLink) -> anyhow::Result<()> {
+        let digest = tokio::select! {
+            digest = push(&opts) => digest?,
+            () = host.stopped() => bail!("stopped"),
+        };
+        Self::print_digest(&digest);
         Ok(())
     }
 
@@ -189,6 +223,21 @@ impl HostLink {
 mod tests {
     use super::*;
     use crate::registry::{IndexRef, References};
+
+    #[test]
+    fn copies_take_the_source_tag_unless_given_one() {
+        let d = format!("sha256:{}", "a".repeat(64));
+        let target = |source: &str, image: &str| {
+            Op::copy_target(&ImageRef::parse_source(source).unwrap(), image).map(|i| i.tag_or_latest())
+        };
+        assert_eq!(target("foo:v1", "cr.hf.co/a/b").unwrap(), "v1");
+        assert_eq!(target(&format!("foo@{d}"), "cr.hf.co/a/b").unwrap(), "latest");
+        assert_eq!(target(&format!("foo:v1@{d}"), "cr.hf.co/a/b").unwrap(), "v1");
+        assert_eq!(target("foo", "cr.hf.co/a/b").unwrap(), "latest");
+        assert_eq!(target("foo:v1", "cr.hf.co/a/b:v2").unwrap(), "v2");
+        let err = target("foo:v1", &format!("cr.hf.co/a/b@{d}")).unwrap_err().to_string();
+        assert!(err.ends_with("copy pushes to a tag, not a digest"), "{err}");
+    }
 
     #[test]
     fn refused_deletes_list_the_references_and_the_commands_that_remove_them() {

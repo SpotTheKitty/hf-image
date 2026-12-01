@@ -13,6 +13,8 @@ use crate::oci::{MANIFEST_ACCEPT, sha256};
 use crate::reference::ImageRef;
 
 const USER_AGENT: &str = concat!("hf-image/", env!("CARGO_PKG_VERSION"));
+/// The largest manifest read, as containerd's.
+pub const MAX_MANIFEST: u64 = 4 << 20;
 /// Where a repository on cr.hf.co is created.
 const NEW_REPOSITORY: &str = "https://huggingface.co/new-container";
 
@@ -210,13 +212,33 @@ impl Registry {
         unreachable!()
     }
 
+    /// A manifest, at most [`MAX_MANIFEST`] bytes. A redirect (registry.k8s.io's to its storage) is
+    /// followed once, to the same scheme and without credentials.
     pub async fn manifest(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
+        self.fetch_manifest(reference, ATTEMPTS).await
+    }
+
+    /// [`Registry::manifest`] in one attempt: for a check that has a fallback (`run`'s staleness).
+    pub async fn manifest_once(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
+        self.fetch_manifest(reference, 1).await
+    }
+
+    async fn fetch_manifest(&self, reference: &str, attempts: u32) -> anyhow::Result<Option<Manifest>> {
         let url = self.url(&format!("/manifests/{reference}"));
-        let resp = self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT)).await?;
+        let get = || self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT));
+        let mut resp = retried("manifest fetch", attempts, get).await?;
+        if resp.status().is_redirection() {
+            let to = redirect(&url, &resp).context("manifest fetch: a redirect without a Location")?;
+            if to.scheme() != reqwest::Url::parse(&url)?.scheme() {
+                bail!("manifest fetch: redirected from {} to {}", reqwest::Url::parse(&url)?.scheme(), to.scheme());
+            }
+            let hop = || async { Ok(self.api.get(to.clone()).header(header::ACCEPT, MANIFEST_ACCEPT).send().await?) };
+            resp = retried("manifest fetch", attempts, hop).await?;
+        }
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let resp = self.checked(resp, "manifest fetch").await?;
+        let mut resp = self.checked(resp, "manifest fetch").await?;
         let media_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -226,7 +248,17 @@ impl Registry {
             .next()
             .unwrap_or_default()
             .to_string();
-        let bytes = resp.bytes().await?;
+        if resp.content_length().is_some_and(|n| n > MAX_MANIFEST) {
+            bail!("manifest {reference} is over {MAX_MANIFEST} bytes");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if (bytes.len() + chunk.len()) as u64 > MAX_MANIFEST {
+                bail!("manifest {reference} is over {MAX_MANIFEST} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let bytes = Bytes::from(bytes);
         let digest = sha256(&bytes);
         // Tags have no `:`: anything else is a digest, and only a matching sha256 one is accepted.
         if reference.contains(':') && reference != digest {
@@ -279,11 +311,13 @@ impl Registry {
     /// `GET` of a blob, following the registry's redirect to a signed URL when it sends one.
     pub async fn download(&self, digest: &str) -> anyhow::Result<Response> {
         let url = self.url(&format!("/blobs/{digest}"));
-        let resp = self.send(|c| c.get(&url)).await?;
+        let resp = retried("blob download", ATTEMPTS, || self.send(|c| c.get(&url))).await?;
         if !resp.status().is_redirection() {
             return self.checked(resp, "blob download").await;
         }
-        check(self.download.get(redirect(&url, &resp)?).send().await?, "blob download").await
+        let to = redirect(&url, &resp)?;
+        let signed = || async { Ok(self.download.get(to.clone()).send().await?) };
+        check(retried("blob download", ATTEMPTS, signed).await?, "blob download").await
     }
 
     /// A small blob (configs, attestations), checked against its digest.
@@ -355,6 +389,77 @@ impl Registry {
         let url = self.url(suffix);
         self.send(|c| c.request(method.clone(), &url).headers(headers.clone()).body(body.clone())).await
     }
+}
+
+/// Attempts at a `GET` that fails to connect, or that the registry answers 429 or 5xx.
+const ATTEMPTS: u32 = 4;
+/// The first wait between attempts, doubled each time, unless the registry sends `Retry-After`.
+const BACKOFF: Duration = Duration::from_millis(250);
+/// The longest `Retry-After` waited for: a registry asking for more gets its answer reported.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// `get`'s response, sent again with backoff while it fails to connect or gets a 429 or a 5xx: a
+/// copy reads 1 + N manifests and every blob from a registry that may rate-limit it. For `GET`s:
+/// a body already streaming is not retried.
+async fn retried<F, Fut>(what: &str, attempts: u32, get: F) -> anyhow::Result<Response>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Response>>,
+{
+    let mut backoff = BACKOFF;
+    for attempt in 1..=attempts {
+        let result = get().await;
+        let wait = match &result {
+            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS || r.status().is_server_error() => {
+                match retry_after(r) {
+                    Some(d) if d > MAX_RETRY_AFTER => None,
+                    asked => Some(asked.unwrap_or(backoff)),
+                }
+            }
+            Err(e) if transient(e) => Some(backoff),
+            _ => None,
+        };
+        match wait {
+            Some(wait) if attempt < attempts => {
+                let why = match &result {
+                    Ok(r) => r.status().to_string(),
+                    Err(e) => without_url(e),
+                };
+                tracing::warn!("{what}: {why}; retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                backoff *= 2;
+            }
+            _ => return result,
+        }
+    }
+    unreachable!()
+}
+
+/// A transient error, described without its URL: a blob's can be signed.
+fn without_url(e: &anyhow::Error) -> String {
+    let Some(r) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) else { return format!("{e:#}") };
+    let kind = match () {
+        _ if r.is_connect() => "connection failed",
+        _ if r.is_timeout() => "timed out",
+        _ => "request failed",
+    };
+    match std::error::Error::source(r) {
+        Some(cause) => format!("{kind}: {cause}"),
+        None => kind.to_string(),
+    }
+}
+
+/// A `Retry-After` in seconds (the HTTP-date form is not used by registries).
+fn retry_after(resp: &Response) -> Option<Duration> {
+    let secs = resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+/// A request that failed to connect, timed out, or broke while being sent.
+fn transient(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(|r| r.is_connect() || r.is_timeout() || r.is_request())
 }
 
 /// The absolute `Location` of a redirect from `url`.
@@ -525,6 +630,157 @@ mod tests {
         let refs = refused.references.unwrap();
         let texts = [&refused.message, &refs.tags[0], &refs.indexes[0].digest, &refs.indexes[0].tags[0]];
         assert!(texts.iter().all(|t| t.contains("pulled OK") && !control(t)), "{texts:?}");
+    }
+
+    /// A client of `app`, served on loopback as a registry that asks for a token (`secret`, from its
+    /// own `/token`) on every `/v2/<repo>` route.
+    async fn serve_with_token(app: Router) -> Arc<Registry> {
+        use axum::http::HeaderMap;
+        use axum::middleware::{self, Next};
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let challenge = format!(r#"Bearer realm="http://{addr}/token",service="registry""#);
+        let guard = move |headers: HeaderMap, req: axum::extract::Request, next: Next| {
+            let challenge = challenge.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let authorized = headers.get(header::AUTHORIZATION).is_some_and(|v| v == "Bearer secret");
+                if path.starts_with("/v2/") && !authorized {
+                    return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response();
+                }
+                next.run(req).await
+            }
+        };
+        let app = app.layer(middleware::from_fn(guard)).route("/token", get(|| async { r#"{"token":"secret"}"# }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Registry::new(&ImageRef::parse(&format!("{addr}/acme/app")).unwrap(), None, true).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_manifest_redirect_is_followed_once_without_credentials() {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        let to = |location: &'static str| {
+            get(move || async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, location)]) })
+        };
+        // The registry's token must not reach the storage it redirects to.
+        let storage = get(|headers: HeaderMap| async move {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some(MANIFEST_ACCEPT);
+            match accept && !headers.contains_key(header::AUTHORIZATION) {
+                true => ([(header::CONTENT_TYPE, "application/vnd.oci.image.index.v1+json")], "{}").into_response(),
+                false => StatusCode::BAD_REQUEST.into_response(),
+            }
+        });
+        let registry = serve_with_token(
+            Router::new()
+                .route("/v2/", get(|| async { StatusCode::OK }))
+                .route("/v2/{ns}/{name}/manifests/v1", to("/storage/v1"))
+                .route("/v2/{ns}/{name}/manifests/v2", to("/v2/acme/app/manifests/v1"))
+                .route("/v2/{ns}/{name}/manifests/v3", to("https://registry.example/v1"))
+                .route("/v2/{ns}/{name}/manifests/v4", get(|| async { StatusCode::TEMPORARY_REDIRECT }))
+                .route("/storage/v1", storage),
+        )
+        .await;
+        let m = registry.manifest("v1").await.unwrap().unwrap();
+        assert_eq!((&m.bytes[..], m.digest), (&b"{}"[..], sha256(b"{}")));
+        // One hop, without the token: the second lands on the registry, which wants one.
+        let err = registry.manifest("v2").await.err().unwrap().to_string();
+        assert!(err.starts_with("cannot write to") && err.ends_with(": access denied"), "a 401: {err}");
+        let err = registry.manifest("v3").await.err().unwrap().to_string();
+        assert_eq!(err, "manifest fetch: redirected from http to https");
+        let err = registry.manifest("v4").await.err().unwrap();
+        assert_eq!(format!("{err:#}"), "manifest fetch: a redirect without a Location: redirect");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_over_the_limit_is_refused() {
+        let route = "/v2/{ns}/{name}/manifests/{reference}";
+        let big = || async { vec![b' '; MAX_MANIFEST as usize + 1] };
+        let err = serve(Router::new().route(route, get(big))).await.manifest("v1").await.err().unwrap().to_string();
+        assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
+        // Chunked, with no Content-Length: refused as it streams.
+        let chunked = || async {
+            let chunks = (0..=MAX_MANIFEST >> 20).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20]));
+            axum::body::Body::from_stream(futures::stream::iter(chunks))
+        };
+        let registry = serve(Router::new().route(route, get(chunked))).await;
+        let err = registry.manifest("v1").await.err().unwrap().to_string();
+        assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
+    }
+
+    #[tokio::test]
+    async fn manifest_and_blob_reads_are_retried_on_429_and_5xx() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Answers each of `statuses` in turn, then 200 with `{}`; counts what it was asked.
+        let flaky = |statuses: Vec<StatusCode>| {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let route = get(move || {
+                let n = count.fetch_add(1, Ordering::Relaxed);
+                let status = statuses.get(n).copied();
+                async move {
+                    match status {
+                        Some(s) => (s, [(header::RETRY_AFTER, "0")], "busy").into_response(),
+                        None => "{}".into_response(),
+                    }
+                }
+            });
+            (route, asked)
+        };
+        let (manifests, asked_m) = flaky(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS]);
+        let (blobs, asked_b) = flaky(vec![StatusCode::BAD_GATEWAY]);
+        let (gone, asked_g) = flaky(vec![StatusCode::NOT_FOUND]);
+        let registry = serve(
+            Router::new()
+                .route("/v2/{ns}/{name}/manifests/v1", manifests)
+                .route("/v2/{ns}/{name}/manifests/gone", gone)
+                .route("/v2/{ns}/{name}/blobs/{digest}", blobs),
+        )
+        .await;
+        assert_eq!(registry.manifest("v1").await.unwrap().unwrap().bytes, &b"{}"[..]);
+        assert_eq!(asked_m.load(Ordering::Relaxed), 3);
+        assert_eq!(registry.fetch_blob(&sha256(b"{}")).await.unwrap(), &b"{}"[..]);
+        assert_eq!(asked_b.load(Ordering::Relaxed), 2);
+        assert!(registry.manifest("gone").await.unwrap().is_none());
+        assert_eq!(asked_g.load(Ordering::Relaxed), 1, "a 404 is an answer");
+    }
+
+    #[tokio::test]
+    async fn a_retried_error_is_logged_without_its_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+        let err = reqwest::get(format!("http://{closed}/blob?signature=s3cr3t")).await.unwrap_err();
+        let err = anyhow::Error::from(err).context("registry request failed");
+        assert!(transient(&err));
+        assert!(format!("{err:#}").contains("s3cr3t"), "reqwest prints it");
+        let logged = without_url(&err);
+        assert!(logged.starts_with("connection failed") && !logged.contains("s3cr3t"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn a_staleness_check_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let busy = get(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::SERVICE_UNAVAILABLE }
+        });
+        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/v1", busy)).await;
+        assert!(registry.manifest_once("v1").await.is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_is_not_waited_for() {
+        let route = get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "3600")], "slow down") });
+        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/v1", route)).await;
+        let fetched = tokio::time::timeout(Duration::from_secs(5), registry.manifest("v1")).await;
+        let err = fetched.expect("answered without waiting").err().unwrap().to_string();
+        assert_eq!(err, "manifest fetch: 429 Too Many Requests: slow down");
     }
 
     #[test]
