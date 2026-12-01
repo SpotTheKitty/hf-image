@@ -6,7 +6,7 @@ an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-e
 ```console
 $ hf container build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
 $ hf container push cr.hf.co/acme/app:v2              # an image already in your Docker store
-$ hf container copy busybox cr.hf.co/acme/busybox     # from any registry, without Docker's store
+$ hf container copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
 $ hf container pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
 $ hf container run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
 $ hf container untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
@@ -46,18 +46,6 @@ Because layers are stored as tar, pushing an image with compressed layers gives 
 `push --preserve-digests` pushes blobs and manifests as stored, still straight to Xet: same digests
 as `docker push`, so signatures and pins by digest keep working, but compressed layers don't
 deduplicate chunk by chunk.
-
-## Copy from another registry
-
-`hf container copy SOURCE IMAGE` brings an image from Docker Hub, ghcr.io, quay.io, nvcr.io or any other
-registry to cr.hf.co, every platform of it. The helper streams each layer from the source registry
-into Xet, not through Docker's image store, and converts layers to tar as `push` does
-(`--preserve-digests` keeps the source's digests). A layer whose download breaks off, or stalls for a
-minute, starts over from its first byte, up to four times in all. SOURCE is named as for `docker pull` (`busybox`,
-`vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's. The
-source must be public, or on cr.hf.co: private images on other registries are not supported, and
-`HF_CONTAINER_TOKEN_REGISTRIES` is only for registries that authenticate with the Hugging Face token.
-`copy` doesn't use Docker's image store, so it works with the classic one too.
 
 ## How it runs
 
