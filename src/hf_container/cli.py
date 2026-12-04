@@ -14,7 +14,7 @@ import click
 from . import docker
 from .docker import Builder, Daemon
 from .helper import LAYOUT, Failed, Helper, Layout
-from .reference import ImageRef, gets_hf_token, source_registry
+from .reference import HF_REGISTRY, ImageRef, gets_hf_token, source_registry
 
 BUILD_FLAGS = ("--push", "--load", "--output", "-o")
 """`docker buildx build` flags that `hf containers build` sets."""
@@ -60,6 +60,55 @@ def hf_token(explicit: str | None) -> str | None:
     from huggingface_hub import get_token
 
     return get_token()
+
+
+@cli.command()
+@click.argument("repo")
+@click.option(
+    "--private",
+    is_flag=True,
+    help="Only members of the namespace can pull (default: the namespace's default visibility).",
+)
+@click.option("--description", help="A short description, shown on the repository's page (500 characters at most).")
+@click.option("--resource-group-id", help="Put the repository in this Resource Group (Team and Enterprise orgs).")
+@click.option("--exist-ok", is_flag=True, help="Succeed when the repository already exists, leaving it as it is.")
+@click.pass_obj
+def create(
+    token: str | None, repo: str, private: bool, description: str | None, resource_group_id: str | None, exist_ok: bool
+) -> None:
+    """Create a container repository on the Hub, before the first push. Prints its URL.
+
+    REPO is <namespace>/<name>, or the image name cr.hf.co/<namespace>/<name>.
+    """
+    from huggingface_hub import constants
+    from huggingface_hub.errors import HfHubHTTPError
+    from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
+
+    name = repo_name(repo)
+    if not (token := hf_token(token)):
+        raise click.ClickException("no Hugging Face token: hf auth login, HF_TOKEN or --token")
+    body: dict[str, object] = {"private": True} if private else {}
+    if description:
+        body["description"] = description
+    if resource_group_id:
+        body["resourceGroupId"] = resource_group_id
+    res = get_session().post(
+        f"{constants.ENDPOINT}/api/containers/{name}", headers=build_hf_headers(token=token), json=body
+    )
+    if res.status_code == 409:
+        if not exist_ok:
+            raise click.ClickException(f"{name} already exists (--exist-ok to accept it)")
+        click.echo(f"{name} already exists", err=True)
+    else:
+        try:
+            hf_raise_for_status(res)
+        except HfHubHTTPError as e:
+            raise click.ClickException(f"could not create {name}: {e}") from None
+    try:
+        url = res.json().get("url")
+    except (ValueError, AttributeError):
+        url = None
+    click.echo(url or f"{constants.ENDPOINT}/containers/{name}")
 
 
 @cli.command(context_settings={"ignore_unknown_options": True})
@@ -226,6 +275,16 @@ def untag(token: str | None, image: str) -> None:
     digest = Helper(Daemon.detect()).run(["untag", str(ref)], hf_token(token))["digest"]
     click.echo(f"untagged {ref.tagged()}; the image stays as {ref.registry}/{ref.repo}@{digest}", err=True)
     click.echo(digest)
+
+
+def repo_name(s: str) -> str:
+    """`<namespace>/<name>` from REPO of `create`: that, or `cr.hf.co/<namespace>/<name>`."""
+    host, slash, rest = s.partition("/")
+    path = rest if slash and host.lower() == HF_REGISTRY else s
+    parts = path.split("/")
+    if len(parts) != 2 or not all(parts) or ":" in path or "@" in path:
+        raise click.ClickException(f"{s!r}: expected <namespace>/<name> or {HF_REGISTRY}/<namespace>/<name>")
+    return path
 
 
 def parse_or_none(s: str) -> ImageRef | None:
